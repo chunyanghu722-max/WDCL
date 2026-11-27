@@ -8,6 +8,7 @@ from scipy.stats import t as student_t
 
 
 OUT = Path("results")
+SEED_TABLE = pd.read_csv(Path(__file__).with_name("seeds.csv"))
 ROTATION = np.array([[1, 1], [-1, 1]]) / np.sqrt(2)
 X_INDEX = np.array([0, 0, 1])
 Z_INDEX = np.array([2, 3, 3])
@@ -87,7 +88,7 @@ def smoothing_and_interpolation():
             source_eigenvalue = np.linalg.eigvalsh(source_gram)[0]
             source_weak = WEAK @ source_gram @ WEAK
             gaussian_radius = epsilon**2 / 2 + delta
-            for seed in range(3701, 3713):
+            for seed in SEED_TABLE.seed:
                 n = 50_000
                 matrices = draw_matrices(np.random.default_rng(seed), n, epsilon, delta)
                 projected, squared_costs = project_rank_one(matrices)

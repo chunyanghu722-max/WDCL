@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares
 
-from curvature import (OUT, draw_matrices, encode, gaussian_gram, project_rank_one,
+from curvature import (OUT, SEED_TABLE, draw_matrices, encode, gaussian_gram,
+                       project_rank_one,
                        source_covariance, summarize)
 
 
@@ -12,7 +13,6 @@ EPSILON = .25
 DELTA = EPSILON**3
 SAMPLE_SIZES = (128, 512, 2048, 8192)
 SIGMAS = (.003, .01, .03)
-SEEDS = range(4801, 4833)
 STARTS = [(a, a, 1.) for a in (0, .05, -.05, .3, -.3)]
 TRUTH = np.array([0, 1, 0, 0])
 
@@ -66,10 +66,11 @@ def fit_local(features, response):
     return fits
 
 
-def regression(matched_factor):
+def regression(matched_factors):
     rows, checks = [], []
     for sigma in SIGMAS:
-        for seed in SEEDS:
+        for seed, batch, calibration_seed in SEED_TABLE.itertuples(index=False):
+            matched_factor = matched_factors[calibration_seed]
             rng = np.random.default_rng(seed)
             trains = feature_laws(rng, max(SAMPLE_SIZES), matched_factor)
             noise = sigma * rng.normal(size=max(SAMPLE_SIZES))
@@ -81,7 +82,7 @@ def regression(matched_factor):
                     design = train[:n]
                     response = design[:, 1] + noise[:n]
                     fits = fit_local(design, response)
-                    setting = dict(sigma=sigma, seed=seed, n=n, method=method)
+                    setting = dict(sigma=sigma, seed=seed, n=n, method=method, batch=batch)
                     for start, (objective, fit) in enumerate(fits):
                         checks.append(dict(**setting, start=start, success=fit.success,
                                            nfev=fit.nfev, objective=objective))
@@ -106,19 +107,27 @@ def regression(matched_factor):
 
 
 def bootstrapped_ratios(fits):
-    rng = np.random.default_rng(4820)
     rows = []
+    metrics = ("param_error", "test_mse")
+    methods = ("svd_target", "matched_gaussian")
+    columns = pd.MultiIndex.from_product([metrics, methods])
     for (sigma, n), subset in fits.groupby(["sigma", "n"]):
-        for metric in ("param_error", "test_mse"):
-            wide = subset.pivot(index="seed", columns="method", values=metric)
-            assert len(wide) == len(SEEDS) and not wide.isna().any().any()
-            projected = wide.svd_target.to_numpy()
-            matched = wide.matched_gaussian.to_numpy()
-            indices = rng.integers(0, len(wide), size=(10_000, len(wide)))
-            ratios = projected[indices].mean(axis=1) / matched[indices].mean(axis=1)
+        wide = subset.pivot(index=["batch", "seed"], columns="method", values=list(metrics))
+        assert len(wide) == len(SEED_TABLE) and not wide.isna().any().any()
+        values = wide.loc[:, columns]
+        rng = np.random.default_rng(20272101)
+        draws = np.zeros((50_000, len(columns)))
+        for _, batch in values.groupby(level="batch"):
+            errors = batch.to_numpy()
+            indices = rng.integers(0, len(batch), size=(len(draws), len(batch)))
+            draws += errors[indices].sum(axis=1)
+        for i, metric in enumerate(metrics):
+            projected = values[(metric, methods[0])].mean()
+            matched = values[(metric, methods[1])].mean()
+            ratios = draws[:, 2*i] / draws[:, 2*i+1]
             lo, hi = np.quantile(ratios, (.025, .975))
-            rows.append(dict(sigma=sigma, n=n, metric=metric, ratio=projected.mean() / matched.mean(),
-                             lower=lo, upper=hi, projected_mean=projected.mean(), matched_mean=matched.mean()))
+            rows.append(dict(sigma=sigma, n=n, metric=metric, ratio=projected / matched,
+                             lower=lo, upper=hi, projected_mean=projected, matched_mean=matched))
     pd.DataFrame(rows).to_csv(OUT / "regression_ratios.csv", index=False)
 
 
@@ -152,14 +161,17 @@ def population_curvature(matched_covariance):
 
 def main():
     OUT.mkdir(exist_ok=True)
-    calibration = draw_matrices(np.random.default_rng(4780), 200_000, EPSILON, DELTA)
-    projected, _ = project_rank_one(calibration)
-    features = encode(projected)
-    covariance = features.T @ features / len(features)
-    np.savetxt(OUT / "calibration_covariance.csv", covariance, delimiter=",")
-    fits = regression(np.linalg.cholesky(covariance))
+    covariances = {}
+    for seed in SEED_TABLE.calibration_seed.unique():
+        calibration = draw_matrices(np.random.default_rng(seed), 200_000, EPSILON, DELTA)
+        projected, _ = project_rank_one(calibration)
+        features = encode(projected)
+        covariances[seed] = features.T @ features / len(features)
+    np.savetxt(OUT / "calibration_covariance.csv", covariances[4780], delimiter=",")
+    regression_factors = {seed: np.linalg.cholesky(matrix) for seed, matrix in covariances.items()}
+    fits = regression(regression_factors)
     bootstrapped_ratios(fits)
-    population_curvature(covariance)
+    population_curvature(covariances[4780])
 
 
 if __name__ == "__main__":
